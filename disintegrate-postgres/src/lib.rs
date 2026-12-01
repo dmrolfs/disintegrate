@@ -12,7 +12,8 @@ pub use crate::event_store::{
 #[cfg(feature = "listener")]
 pub use crate::listener::{
     id_indexer::{Error as PgIdIndexerError, PgIdIndexer},
-    AbortRetry, PgEventListener, PgEventListenerConfig, PgEventListenerError, RetryAction,
+    AbortRetry, PgEventListener, PgEventListenerConfig, PgEventListenerError,
+    PgEventListenerErrorKind, RetryAction,
 };
 pub use crate::snapshotter::PgSnapshotter;
 use disintegrate::{DecisionMaker, Event, EventSourcedStateStore, SnapshotConfig, WithSnapshot};
