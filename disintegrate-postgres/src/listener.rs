@@ -13,15 +13,14 @@ use crate::{Error, Migrator, PgEventId};
 use async_trait::async_trait;
 use disintegrate::{Event, EventListener, StreamItem, StreamQuery};
 use disintegrate_serde::Serde;
-use futures::future::join_all;
-use futures::{try_join, Future, StreamExt};
+use futures::{Future, StreamExt};
 use sqlx::{Postgres, Row, Transaction};
 use std::error::Error as StdError;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::event_store::PgEventStore;
@@ -112,29 +111,36 @@ where
     /// # Returns
     ///
     /// A `Result` indicating the success or failure of the listener process.
+    /// A terminal executor or notifier error aborts and drains all sibling tasks.
+    /// Dropping this future aborts every owned task; handlers must tolerate replay.
     pub async fn start(self) -> Result<(), Error> {
         if self.intialize {
             Migrator::new(self.event_store.clone())
                 .init_listener()
                 .await?;
         }
-        let mut handles = vec![];
+        let mut tasks = JoinSet::new();
         let mut wakers = vec![];
         for executor in self.executors {
             executor.init().await?;
-            let (waker, task) = executor.run();
+            let waker = executor.run(&mut tasks);
             if let Some(waker) = waker {
                 wakers.push(waker);
             }
-            handles.push(task);
         }
         if !wakers.is_empty() {
             let pool = self.event_store.pool.clone();
             let shutdown = self.shutdown_token.clone();
-            let watch_new_events = tokio::spawn(async move {
+            tasks.spawn(async move {
                 loop {
-                    let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
-                    listener.listen("new_events").await?;
+                    let mut listener = tokio::select! {
+                        result = async {
+                            let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
+                            listener.listen("new_events").await?;
+                            Ok::<_, sqlx::Error>(listener)
+                        } => result?,
+                        _ = shutdown.cancelled() => return Ok(()),
+                    };
                     loop {
                         tokio::select! {
                             msg = listener.try_recv() => {
@@ -154,9 +160,17 @@ where
                     }
                 }
             });
-            handles.push(watch_new_events);
         }
-        join_all(handles).await;
+        while let Some(result) = tasks.join_next().await {
+            let result = result
+                .map_err(Error::ListenerTask)
+                .and_then(|result| result);
+            if let Err(error) = result {
+                self.shutdown_token.cancel();
+                tasks.shutdown().await;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -174,12 +188,15 @@ where
         shutdown: F,
     ) -> Result<(), Error> {
         let shutdown_token = self.shutdown_token.clone();
-        let shutdown_handle = async move {
-            shutdown.await;
-            shutdown_token.cancel();
-            Ok::<(), Error>(())
-        };
-        try_join!(self.start(), shutdown_handle).map(|_| ())
+        let start = self.start();
+        tokio::pin!(start);
+        tokio::select! {
+            result = &mut start => result,
+            _ = shutdown => {
+                shutdown_token.cancel();
+                start.await
+            }
+        }
     }
 }
 
@@ -317,6 +334,8 @@ impl<R> PgEventListenerConfig<R> {
     ///
     /// The updated `PgEventListenerConfig` instance with the db notifier set.
     /// When the db notifier is enabled, the event listener will handle events in "real time".
+    /// A failed notifier connection or LISTEN operation terminates all listeners with an error;
+    /// the executor retry policy does not apply to the notifier. Restart the listener to recover.
     pub fn with_notifier(mut self) -> Self {
         self.notifier_enabled = true;
         self
@@ -345,12 +364,14 @@ enum ListenerExecutionControl {
     Continue,
     /// Stop the listener loop and terminate processing.
     Stop,
+    /// Retry policy exhausted; unlike shutdown, this is a failure.
+    Abort,
 }
 
 #[async_trait]
 trait EventListenerExecutor<E: Event + Clone> {
     async fn init(&self) -> Result<(), Error>;
-    fn run(&self) -> (Option<ExecutorWaker<E>>, JoinHandle<Result<(), Error>>);
+    fn run(&self, tasks: &mut JoinSet<Result<(), Error>>) -> Option<ExecutorWaker<E>>;
 }
 
 /// Executor for a registered event listener, handling polling, notification, and error management.
@@ -553,10 +574,13 @@ where
             match self.try_execute().await {
                 Ok(_) => break ListenerExecutionControl::Continue,
                 Err(err) => match self.config.retry.retry(err, attempts) {
-                    RetryAction::Abort => break ListenerExecutionControl::Stop,
+                    RetryAction::Abort => break ListenerExecutionControl::Abort,
                     RetryAction::Wait { duration } => {
                         attempts += 1;
-                        tokio::time::sleep(duration).await;
+                        tokio::select! {
+                            _ = self.shutdown_token.cancelled() => break ListenerExecutionControl::Stop,
+                            _ = tokio::time::sleep(duration) => {},
+                        }
                     }
                 },
             }
@@ -564,12 +588,12 @@ where
     }
 
     /// Spawns the event handler as a background task, polling and/or waiting for notifications.
-    pub fn spawn_task(self) -> JoinHandle<Result<(), Error>> {
+    pub fn spawn_task(self, tasks: &mut JoinSet<Result<(), Error>>) {
         let shutdown = self.shutdown_token.clone();
         let mut poll = tokio::time::interval(self.config.poll);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut wake_tx = self.wake_channel.1.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 let outcome = tokio::select! {
                     Ok(()) = wake_tx.changed() => self.execute().await,
@@ -579,10 +603,15 @@ where
                 match outcome {
                     ListenerExecutionControl::Continue => {}
                     ListenerExecutionControl::Stop => break,
+                    ListenerExecutionControl::Abort => {
+                        return Err(Error::ListenerAborted {
+                            listener_id: self.event_handler.id().to_owned(),
+                        })
+                    }
                 }
             }
             Ok(())
-        })
+        });
     }
 }
 
@@ -607,7 +636,7 @@ where
         Ok(())
     }
 
-    fn run(&self) -> (Option<ExecutorWaker<E>>, JoinHandle<Result<(), Error>>) {
+    fn run(&self, tasks: &mut JoinSet<Result<(), Error>>) -> Option<ExecutorWaker<E>> {
         let waker = if self.config.notifier_enabled {
             Some(ExecutorWaker {
                 wake_tx: self.wake_channel.0.clone(),
@@ -616,7 +645,8 @@ where
         } else {
             None
         };
-        (waker, self.clone().spawn_task())
+        self.clone().spawn_task(tasks);
+        waker
     }
 }
 

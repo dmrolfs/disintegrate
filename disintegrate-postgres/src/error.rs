@@ -6,6 +6,13 @@ use crate::migrator;
 /// Represents all the ways a method can fail within Disintegrate Postgres.
 #[derive(Error, Debug)]
 pub enum Error {
+    /// A listener's retry policy refused another attempt.
+    /// The original error was consumed by the retry policy, which is responsible for recording it.
+    #[error("listener {listener_id} exhausted its retry policy")]
+    ListenerAborted { listener_id: String },
+    /// A listener task panicked or was cancelled unexpectedly.
+    #[error("listener task failed")]
+    ListenerTask(#[source] tokio::task::JoinError),
     /// Error returned from the migrator.
     #[error(transparent)]
     Migration(#[from] migrator::Error),
